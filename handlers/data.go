@@ -1,6 +1,9 @@
 package handlers
 
-import "strconv"
+import (
+	"strconv"
+	"time"
+)
 
 type DATA struct{}
 
@@ -37,7 +40,7 @@ func (*DATA) Callback(client *SeedLinkClient, provider SeedLinkProvider, consume
 
 	client.SetSequence(sequence)
 	client.StartTime = startTime
-	client.EndTime = provider.GetCurrentTime()
+	client.EndTime = time.Time{}
 	_, err := client.Write([]byte(RES_OK))
 	return err
 }

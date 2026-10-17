@@ -147,10 +147,9 @@ func TestEndSendsHistoryBeforeQueuedLiveData(t *testing.T) {
 		Network:   "NW",
 		Location:  "00",
 		StartTime: time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC),
-		EndTime:   time.Date(2024, 1, 2, 3, 1, 0, 0, time.UTC),
 	}
 	consumer := &testConsumer{onSubscribe: func(handler func(SeedLinkDataPacket)) {
-		handler(SeedLinkDataPacket{Timestamp: client.EndTime.UnixMilli(), SampleRate: 1, Channel: "BHZ", DataArr: []int32{2}})
+		handler(SeedLinkDataPacket{Timestamp: client.StartTime.Add(time.Minute).UnixMilli(), SampleRate: 1, Channel: "BHZ", DataArr: []int32{2}})
 	}}
 
 	if err := (&END{DataType: mseedio.INT32}).Callback(client, testProvider{}, consumer); err != nil {
@@ -176,7 +175,6 @@ func TestEndTrimsOverlappingLiveSamples(t *testing.T) {
 		Network:   "NW",
 		Location:  "00",
 		StartTime: started,
-		EndTime:   started.Add(2 * time.Second),
 	}
 	provider := testProvider{history: []SeedLinkDataPacket{{
 		Timestamp:  started.Add(250 * time.Millisecond).UnixMilli(),
@@ -227,7 +225,6 @@ func TestEndPreservesContiguousSamplesRoundedToMilliseconds(t *testing.T) {
 		Network:   "NW",
 		Location:  "00",
 		StartTime: started,
-		EndTime:   started.Add(4 * time.Second),
 	}
 	provider := testProvider{history: []SeedLinkDataPacket{{
 		Timestamp:  started.UnixMilli(),
@@ -272,7 +269,6 @@ func TestEndClipsHistoryToRequestedStart(t *testing.T) {
 		Network:   "NW",
 		Location:  "00",
 		StartTime: started.Add(500 * time.Millisecond),
-		EndTime:   started.Add(time.Second),
 	}
 	provider := testProvider{history: []SeedLinkDataPacket{{
 		Timestamp:  started.UnixMilli(),

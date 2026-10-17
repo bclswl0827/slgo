@@ -18,6 +18,9 @@ func (e *END) Callback(client *SeedLinkClient, provider SeedLinkProvider, consum
 		network  = client.Network
 	)
 	clientID := client.RemoteAddr().String()
+	// A completed TIME window is a finite extraction, not a request to keep
+	// streaming from the time END arrives.
+	historyOnly := !client.EndTime.IsZero() && !client.EndTime.After(provider.GetCurrentTime())
 
 	var (
 		deliveryMutex sync.Mutex
@@ -51,6 +54,15 @@ func (e *END) Callback(client *SeedLinkClient, provider SeedLinkProvider, consum
 					data.DataArr = data.DataArr[skip:]
 				}
 			}
+			if historyOnly {
+				keep := sort.Search(len(data.DataArr), func(i int) bool {
+					return !sampleTime(startTime, i, data.SampleRate).Before(client.EndTime)
+				})
+				if keep == 0 {
+					return nil
+				}
+				data.DataArr = data.DataArr[:keep]
+			}
 		}
 		newSeq, dataBytes, recordEnd, err := sendSeedLinkPacketAt(
 			station, location, network, e.DataType, client.GetSequence(), data, startTime,
@@ -68,85 +80,102 @@ func (e *END) Callback(client *SeedLinkClient, provider SeedLinkProvider, consum
 		return nil
 	}
 
-	// Subscribe before querying history so live packets arriving during the
-	// query can be queued and delivered after the historical window.
-	err := consumer.Subscribe(
-		clientID,
-		client.Channels,
-		func(data SeedLinkDataPacket) {
-			deliveryMutex.Lock()
-			defer deliveryMutex.Unlock()
-			if failed {
-				return
-			}
-			if !historyReady {
-				data.DataArr = append([]int32(nil), data.DataArr...)
-				pending = append(pending, data)
-				return
-			}
-			if err := deliver(data); err != nil {
-				failed = true
-				_ = client.Close()
-			}
-		},
-	)
-	if err != nil {
-		_, _ = client.Write([]byte(RES_ERR))
-		return err
+	var err error
+	if !historyOnly {
+		// Subscribe before querying history so live packets arriving during the
+		// query can be queued and delivered after the historical window.
+		err = consumer.Subscribe(
+			clientID,
+			client.Channels,
+			func(data SeedLinkDataPacket) {
+				deliveryMutex.Lock()
+				defer deliveryMutex.Unlock()
+				if failed {
+					return
+				}
+				if !historyReady {
+					data.DataArr = append([]int32(nil), data.DataArr...)
+					pending = append(pending, data)
+					return
+				}
+				if err := deliver(data); err != nil {
+					failed = true
+					_ = client.Close()
+				}
+			},
+		)
+		if err != nil {
+			_, _ = client.Write([]byte(RES_ERR))
+			return err
+		}
+		client.Streaming = true
 	}
-	client.Streaming = true
 
-	var historyRecords []SeedLinkDataPacket
+	var records []SeedLinkDataPacket
 	if !client.StartTime.IsZero() {
 		endTime := client.EndTime
 		if endTime.IsZero() {
+			// Take the cutoff after subscribing. Packets published while history
+			// is queried or sent are buffered by the subscription above.
 			endTime = provider.GetCurrentTime()
 		}
-		historyRecords, err = provider.QueryHistory(client.StartTime, endTime, client.Channels)
+		records, err = provider.QueryHistory(client.StartTime, endTime, client.Channels)
 		if err != nil {
 			deliveryMutex.Lock()
 			failed = true
 			deliveryMutex.Unlock()
-			_ = consumer.Unsubscribe(clientID)
-			client.Streaming = false
+			if client.Streaming {
+				_ = consumer.Unsubscribe(clientID)
+				client.Streaming = false
+			}
 			_, _ = client.Write([]byte(RES_ERR))
 			return err
 		}
-		historyRecords = append([]SeedLinkDataPacket(nil), historyRecords...)
-		sort.SliceStable(historyRecords, func(i, j int) bool {
-			return historyRecords[i].Timestamp < historyRecords[j].Timestamp
-		})
+		records = append([]SeedLinkDataPacket(nil), records...)
 	}
 
 	deliveryMutex.Lock()
-	for _, dataPacket := range historyRecords {
-		if err = deliver(dataPacket); err != nil {
-			break
-		}
-	}
-	sort.SliceStable(pending, func(i, j int) bool {
-		return pending[i].Timestamp < pending[j].Timestamp
-	})
-	for _, dataPacket := range pending {
-		if err != nil {
-			break
-		}
-		err = deliver(dataPacket)
-	}
+	records = append(records, pending...)
 	pending = nil
-	if err == nil {
-		historyReady = true
-	} else {
-		failed = true
-	}
 	deliveryMutex.Unlock()
-	if err != nil {
-		_ = consumer.Unsubscribe(clientID)
-		client.Streaming = false
-		return err
-	}
 
-	return nil
+	for {
+		sort.SliceStable(records, func(i, j int) bool {
+			return records[i].Timestamp < records[j].Timestamp
+		})
+		// historyReady stays false while this goroutine writes, allowing live
+		// callbacks to enqueue without waiting for slow network writes.
+		for _, dataPacket := range records {
+			if err = deliver(dataPacket); err != nil {
+				break
+			}
+		}
+
+		deliveryMutex.Lock()
+		if err != nil {
+			failed = true
+			deliveryMutex.Unlock()
+			if client.Streaming {
+				_ = consumer.Unsubscribe(clientID)
+				client.Streaming = false
+			}
+			return err
+		}
+		records = pending
+		pending = nil
+		if len(records) == 0 {
+			historyReady = true
+			deliveryMutex.Unlock()
+			if historyOnly {
+				if _, err = client.Write([]byte(RES_END)); err != nil {
+					return err
+				}
+				return client.Close()
+			}
+			return nil
+		}
+		deliveryMutex.Unlock()
+	}
 }
 
 // Fallback of "END" command, implements handler interface

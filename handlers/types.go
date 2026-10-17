@@ -27,6 +27,7 @@ const (
 const (
 	RES_OK  = "OK\r\n"
 	RES_ERR = "ERROR\r\n"
+	RES_END = "END"
 )
 
 type SeedLinkChannel struct {

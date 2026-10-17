@@ -22,7 +22,9 @@ func (t *TIME) Callback(client *SeedLinkClient, provider SeedLinkProvider, consu
 		_, writeErr := client.Write([]byte(RES_ERR))
 		return writeErr
 	}
-	endTime := provider.GetCurrentTime()
+	// An open-ended request is bounded only after END has subscribed to live
+	// data, so negotiation latency cannot leave a gap before the subscription.
+	var endTime time.Time
 	if len(args) == 2 {
 		endTime, err = parseSeedLinkTime(args[1])
 		if err != nil || endTime.Before(startTime) {
