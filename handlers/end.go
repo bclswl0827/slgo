@@ -32,16 +32,24 @@ func (e *END) Callback(client *SeedLinkClient, provider SeedLinkProvider, consum
 	deliver := func(data SeedLinkDataPacket) error {
 		startTime := time.UnixMilli(data.Timestamp).UTC()
 		if data.SampleRate > 0 && len(data.DataArr) > 0 {
-			previousEnd := sentThrough[data.Channel]
+			previousEnd, sent := sentThrough[data.Channel]
 			if previousEnd.Before(client.StartTime) {
-				previousEnd = client.StartTime
+				previousEnd, sent = client.StartTime, false
 			}
 			if previousEnd.After(startTime) {
+				overlap := previousEnd.Sub(startTime)
 				// Millisecond timestamps can round a contiguous record back by less
 				// than one millisecond. Preserve its samples and correct the time.
-				if previousEnd.Sub(startTime) < time.Millisecond && data.SampleRate < 1000 {
+				if overlap < time.Millisecond && data.SampleRate < 1000 {
 					startTime = previousEnd
-				} else {
+				} else if !sent || overlap >= halfSamplePeriod(data.SampleRate) {
+					// Less than half a sample after an already sent record is not a
+					// real overlap: a sampling clock slightly faster than nominal
+					// makes the previous nominal end run past this record's start.
+					// Those samples are new and keep their own time, as MiniSEED
+					// treats such records as continuous. Shifting them to the
+					// previous end would accumulate the drift and drop samples.
+					//
 					// Find the first sample at or after the end of this channel's
 					// previous record. Search avoids overflowing rate * duration.
 					skip := sort.Search(len(data.DataArr), func(i int) bool {

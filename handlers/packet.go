@@ -33,6 +33,12 @@ func sampleTime(start time.Time, sampleCount, sampleRate int) time.Time {
 		time.Duration(sampleCount%sampleRate)*time.Second/time.Duration(sampleRate))
 }
 
+// halfSamplePeriod is the timing tolerance within which adjacent records are
+// treated as continuous rather than overlapping.
+func halfSamplePeriod(sampleRate int) time.Duration {
+	return time.Second / time.Duration(sampleRate) / 2
+}
+
 // MiniSEED fixed headers store time in 100-microsecond units. Round forward so
 // a later chunk cannot be encoded as starting before the preceding chunk ends.
 func miniSeedStartTime(t time.Time) time.Time {

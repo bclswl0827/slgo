@@ -268,3 +268,41 @@ func (c *blockedHistoryConn) Write(data []byte) (int, error) {
 	})
 	return c.memoryConn.Write(data)
 }
+
+// countSamples returns the samples carried by a stream of 520-byte records.
+func countSamples(t *testing.T, output []byte) int {
+	t.Helper()
+	var total int
+	for offset := 0; offset+520 <= len(output); offset += 520 {
+		var fixed mseedio.FixedSection
+		if err := fixed.Parse(output[offset+8:offset+56], mseedio.MSBFIRST); err != nil {
+			t.Fatal(err)
+		}
+		total += int(fixed.SamplesNumber)
+	}
+	return total
+}
+
+func TestEndKeepsSamplesFromFastSamplingClock(t *testing.T) {
+	for _, rate := range []int{50, 250} {
+		for _, ppm := range []int{10, 50, 100, -50} {
+			started := time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)
+			conn := &memoryConn{}
+			client := &SeedLinkClient{Conn: conn, Station: "STA", Network: "NW", Location: "00", StartTime: started}
+			// One-second records from a clock running ppm fast: each record's
+			// measured start comes slightly before the previous nominal end.
+			const records = 1800
+			history := make([]SeedLinkDataPacket, records)
+			for i := range history {
+				at := started.Add(900*time.Microsecond + time.Duration(i)*(time.Second-time.Duration(ppm)*time.Microsecond))
+				history[i] = SeedLinkDataPacket{Timestamp: at.UnixMilli(), SampleRate: rate, Channel: "BHZ", DataArr: make([]int32, rate)}
+			}
+			if err := (&END{DataType: mseedio.INT32}).Callback(client, testProvider{history: history}, &testConsumer{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := countSamples(t, conn.Bytes()); got != records*rate {
+				t.Fatalf("%d Hz at %+d ppm sent %d samples, want %d", rate, ppm, got, records*rate)
+			}
+		}
+	}
+}
