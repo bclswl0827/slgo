@@ -150,6 +150,45 @@ func readReply(t *testing.T, reader *bufio.Reader, want string) {
 	}
 }
 
+type waitingProvider struct {
+	serverProvider
+	started chan struct{}
+}
+
+func (p waitingProvider) StreamHistory(ctx context.Context, _, _ time.Time, _ []handlers.SeedLinkChannel, _ func([]handlers.SeedLinkDataPacket) error) error {
+	close(p.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestPeerDisconnectCancelsHistory(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	provider := waitingProvider{started: make(chan struct{})}
+	server := New(provider, &serverConsumer{}, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.handleConnection(ctx, &handlers.SeedLinkClient{Conn: conn}, builtinCommands(mseedio.INT32))
+	}()
+	writeCommand(t, peer, "TIME 2024,01,01,00,00,00\r\n")
+	readReply(t, bufio.NewReader(peer), handlers.RES_OK)
+	writeCommand(t, peer, "END\r\n")
+	select {
+	case <-provider.started:
+	case <-time.After(time.Second):
+		t.Fatal("history did not start")
+	}
+	_ = peer.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("history did not stop")
+	}
+}
+
 type serverProvider struct{}
 
 func (serverProvider) GetSoftware() string                            { return "test" }

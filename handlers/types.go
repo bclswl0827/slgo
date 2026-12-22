@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"io"
 	"net"
@@ -35,8 +36,17 @@ type SeedLinkChannel struct {
 	ChannelType string
 }
 
+// StreamOptions controls per-connection limits. Zero uses the default;
+// a negative value disables that limit.
+type StreamOptions struct {
+	WriteTimeout    time.Duration // per write, default 30 seconds
+	MaxPendingBytes int           // queued live samples and packet headers, default 16 MiB
+}
+
 type SeedLinkClient struct {
 	net.Conn
+	Context       context.Context
+	StreamOptions StreamOptions
 
 	sequenceMutex sync.Mutex
 	sequence      int64
@@ -58,6 +68,10 @@ type SeedLinkClient struct {
 // command handlers may write concurrently, but SeedLink records must never be
 // interleaved on the wire.
 func (c *SeedLinkClient) Write(data []byte) (int, error) {
+	return c.write(data, false)
+}
+
+func (c *SeedLinkClient) write(data []byte, reusable bool) (int, error) {
 	if c == nil || c.Conn == nil {
 		return 0, net.ErrClosed
 	}
@@ -71,28 +85,41 @@ func (c *SeedLinkClient) Write(data []byte) (int, error) {
 	}
 
 	c.writeMutex.Lock()
+	timeout := c.StreamOptions.WriteTimeout
+	if timeout == 0 {
+		timeout = 30 * time.Second
+	}
+	if timeout > 0 {
+		if err := c.Conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			c.writeMutex.Unlock()
+			return 0, err
+		}
+	}
 	written := 0
+	var err error
 	for written < len(data) {
-		n, err := c.Conn.Write(data[written:])
+		var n int
+		n, err = c.Conn.Write(data[written:])
 		written += n
 		if err != nil {
-			c.writeMutex.Unlock()
-			if hook != nil && written > 0 {
-				hook(c, data[:written])
-			}
-			return written, err
+			break
 		}
 		if n == 0 {
-			c.writeMutex.Unlock()
-			return written, io.ErrNoProgress
+			err = io.ErrNoProgress
+			break
 		}
 	}
 	c.writeMutex.Unlock()
 
 	if hook != nil && written > 0 {
-		hook(c, data[:written])
+		data = data[:written]
+		// A hook may retain the bytes across future buffer reuse.
+		if reusable {
+			data = bytes.Clone(data)
+		}
+		hook(c, data)
 	}
-	return written, nil
+	return written, err
 }
 
 // SetDataHandler configures the callback invoked after bytes are written to
@@ -163,6 +190,27 @@ type SeedLinkProvider interface {
 	GetStreams() []SeedLinkStream
 	GetCapabilities() []SeedLinkCapability
 	QueryHistory(startTime, endTime time.Time, channels []SeedLinkChannel) ([]SeedLinkDataPacket, error)
+}
+
+// SeedLinkHistoryStreamer optionally replaces QueryHistory. Yield non-empty
+// batches in global timestamp order, synchronously, stopping on error or ctx.Done.
+// The provider may reuse samples after yield returns.
+type SeedLinkHistoryStreamer interface {
+	StreamHistory(ctx context.Context, start, end time.Time, channels []SeedLinkChannel, yield func([]SeedLinkDataPacket) error) error
+}
+
+// SeedLinkRecord describes one 512-byte MiniSEED 2 record. EndTime is exclusive.
+// Metadata must match the record. See README for supported encodings.
+type SeedLinkRecord struct {
+	StartTime, EndTime time.Time
+	Channel            string
+	Record             [512]byte
+}
+
+// SeedLinkRecordProvider takes precedence over SeedLinkHistoryStreamer. Yield
+// records synchronously in start-time order and propagate any yield error.
+type SeedLinkRecordProvider interface {
+	StreamRecords(ctx context.Context, start, end time.Time, channels []SeedLinkChannel, yield func(SeedLinkRecord) error) error
 }
 
 // Consumer interface for SeedLink server to stream data

@@ -23,7 +23,9 @@ type SeedLinkCommand struct {
 }
 
 type SeedLinkServer struct {
-	hooks    handlers.SeedLinkHooks
-	Provider handlers.SeedLinkProvider
-	Consumer handlers.SeedLinkConsumer
+	hooks handlers.SeedLinkHooks
+	// StreamOptions is copied to each connection. Configure before Start.
+	StreamOptions handlers.StreamOptions
+	Provider      handlers.SeedLinkProvider
+	Consumer      handlers.SeedLinkConsumer
 }

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"io"
 	"strings"
 
 	"github.com/bclswl0827/slgo/handlers"
@@ -13,22 +12,47 @@ import (
 var errCommandTooLong = errors.New("seedlink command too long")
 
 func (s *SeedLinkServer) handleConnection(ctx context.Context, client *handlers.SeedLinkClient, commands map[string]SeedLinkCommand) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	client.Context = ctx
+	client.StreamOptions = s.StreamOptions
 	if s.hooks != nil {
 		client.SetDataHandler(s.hooks.OnData)
 		s.hooks.OnConnection(client)
 		defer s.hooks.OnClose(client)
 	}
 
-	reader := bufio.NewReader(client)
-	connectionDone := make(chan struct{})
+	// Keep reading while END is blocked in a provider so peer disconnects
+	// and BYE cancel the query. Only this goroutine reads the connection.
+	input := make(chan string, 1)
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = client.Close()
-		case <-connectionDone:
+		defer cancel()
+		reader := bufio.NewReader(client)
+		for {
+			line, err := readCommand(reader)
+			if err != nil {
+				if errors.Is(err, errCommandTooLong) {
+					_, _ = client.Write([]byte(handlers.RES_ERR))
+				}
+				return
+			}
+			if strings.EqualFold(strings.TrimSpace(line), "BYE") {
+				return
+			}
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			select {
+			case input <- line:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
-	defer close(connectionDone)
+	go func() {
+		<-ctx.Done()
+		_ = client.Close()
+	}()
 	defer func() {
 		if client.Streaming {
 			_ = s.Consumer.Unsubscribe(client.RemoteAddr().String())
@@ -38,15 +62,11 @@ func (s *SeedLinkServer) handleConnection(ctx context.Context, client *handlers.
 	}()
 
 	for {
-		clientMessage, err := readCommand(reader)
-		if err != nil {
-			if errors.Is(err, errCommandTooLong) {
-				_, _ = client.Write([]byte(handlers.RES_ERR))
-			}
-			if errors.Is(err, io.EOF) || ctx.Err() != nil {
-				return
-			}
+		var clientMessage string
+		select {
+		case <-ctx.Done():
 			return
+		case clientMessage = <-input:
 		}
 
 		argumentList := strings.Fields(clientMessage)
@@ -57,9 +77,6 @@ func (s *SeedLinkServer) handleConnection(ctx context.Context, client *handlers.
 		argumentList[0] = mainArgument
 
 		// INFO and BYE are the only commands accepted while streaming.
-		if mainArgument == "BYE" {
-			return
-		}
 		if client.Streaming && mainArgument != "INFO" {
 			_, _ = client.Write([]byte(handlers.RES_ERR))
 			continue
@@ -77,6 +94,9 @@ func (s *SeedLinkServer) handleConnection(ctx context.Context, client *handlers.
 		args := argumentList[1:]
 		if err := cmd.Handler.Callback(client, s.Provider, s.Consumer, args...); err != nil {
 			cmd.Handler.Fallback(client, s.Provider, s.Consumer, args...)
+			if mainArgument == "END" {
+				return
+			}
 		}
 	}
 }

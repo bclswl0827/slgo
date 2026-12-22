@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -79,18 +80,31 @@ func (p *provider) GetCapabilities() []handlers.SeedLinkCapability {
 }
 
 func (p *provider) QueryHistory(startTime, endTime time.Time, channels []handlers.SeedLinkChannel) ([]handlers.SeedLinkDataPacket, error) {
+	var history []handlers.SeedLinkDataPacket
+	err := p.StreamHistory(context.Background(), startTime, endTime, channels, func(batch []handlers.SeedLinkDataPacket) error {
+		history = append(history, batch...)
+		return nil
+	})
+	return history, err
+}
+
+// StreamHistory generates one bounded batch at a time, in timestamp order.
+func (p *provider) StreamHistory(ctx context.Context, startTime, endTime time.Time, channels []handlers.SeedLinkChannel, yield func([]handlers.SeedLinkDataPacket) error) error {
 	channels = lo.Filter(channels, func(item handlers.SeedLinkChannel, _ int) bool {
 		return lo.Contains([]string{"EHN", "EHE", "EHZ"}, item.ChannelName)
 	})
 	if len(channels) == 0 {
-		return nil, errors.New("no available channel!")
+		return errors.New("no available channel!")
 	}
 
-	dataPackets := make([]handlers.SeedLinkDataPacket, 0)
+	dataPackets := make([]handlers.SeedLinkDataPacket, 0, 126)
 
 	// Generate full seconds; the server trims samples before the requested time.
 	firstRecord := startTime.Truncate(time.Second)
 	for recordTime := firstRecord; recordTime.Before(endTime); recordTime = recordTime.Add(time.Second) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		for _, channel := range channels {
 			dataPacket := handlers.SeedLinkDataPacket{
 				Timestamp:  recordTime.UnixMilli(),
@@ -99,8 +113,17 @@ func (p *provider) QueryHistory(startTime, endTime time.Time, channels []handler
 				DataArr:    generateSineWave(SAMPLE_RATE),
 			}
 			dataPackets = append(dataPackets, dataPacket)
+			if len(dataPackets) == cap(dataPackets) {
+				if err := yield(dataPackets); err != nil {
+					return err
+				}
+				dataPackets = dataPackets[:0]
+			}
 		}
 	}
 
-	return dataPackets, nil
+	if len(dataPackets) != 0 {
+		return yield(dataPackets)
+	}
+	return nil
 }

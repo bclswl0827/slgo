@@ -1,192 +1,253 @@
 package handlers
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
 )
 
-type END struct {
-	DataType int
+type END struct{ DataType int }
+
+var ErrPendingOverflow = errors.New("slgo: pending live data limit exceeded")
+
+// liveQueue protects the transition to live delivery. While catching up, only
+// the END goroutine writes; publishers never wait for history I/O.
+type liveQueue struct {
+	sync.Mutex
+	pending       []SeedLinkDataPacket
+	dirty         bool
+	bytes, limit  int
+	ready, failed bool
 }
 
-// Callback of "END" command, implements handler interface
-func (e *END) Callback(client *SeedLinkClient, provider SeedLinkProvider, consumer SeedLinkConsumer, args ...string) error {
-	var (
-		station  = client.Station
-		location = client.Location
-		network  = client.Network
-	)
-	clientID := client.RemoteAddr().String()
-	// A completed TIME window is a finite extraction, not a request to keep
-	// streaming from the time END arrives.
-	historyOnly := !client.EndTime.IsZero() && !client.EndTime.After(provider.GetCurrentTime())
+var packetBytes = int(reflect.TypeOf(SeedLinkDataPacket{}).Size())
 
-	var (
-		deliveryMutex sync.Mutex
-		pending       []SeedLinkDataPacket
-		historyReady  bool
-		failed        bool
-		sentThrough   = make(map[string]time.Time)
-	)
-	deliver := func(data SeedLinkDataPacket) error {
-		startTime := time.UnixMilli(data.Timestamp).UTC()
-		if data.SampleRate > 0 && len(data.DataArr) > 0 {
-			previousEnd, sent := sentThrough[data.Channel]
-			if previousEnd.Before(client.StartTime) {
-				previousEnd, sent = client.StartTime, false
-			}
-			if previousEnd.After(startTime) {
-				overlap := previousEnd.Sub(startTime)
-				// Millisecond timestamps can round a contiguous record back by less
-				// than one millisecond. Preserve its samples and correct the time.
-				if overlap < time.Millisecond && data.SampleRate < 1000 {
-					startTime = previousEnd
-				} else if !sent || overlap >= halfSamplePeriod(data.SampleRate) {
-					// Less than half a sample after an already sent record is not a
-					// real overlap: a sampling clock slightly faster than nominal
-					// makes the previous nominal end run past this record's start.
-					// Those samples are new and keep their own time, as MiniSEED
-					// treats such records as continuous. Shifting them to the
-					// previous end would accumulate the drift and drop samples.
-					//
-					// Find the first sample at or after the end of this channel's
-					// previous record. Search avoids overflowing rate * duration.
-					skip := sort.Search(len(data.DataArr), func(i int) bool {
-						return !sampleTime(startTime, i, data.SampleRate).Before(previousEnd)
-					})
-					if skip >= len(data.DataArr) {
-						return nil
-					}
-					startTime = sampleTime(startTime, skip, data.SampleRate)
-					data.DataArr = data.DataArr[skip:]
-				}
-			}
-			if historyOnly {
-				keep := sort.Search(len(data.DataArr), func(i int) bool {
-					return !sampleTime(startTime, i, data.SampleRate).Before(client.EndTime)
-				})
-				if keep == 0 {
-					return nil
-				}
-				data.DataArr = data.DataArr[:keep]
-			}
+func (q *liveQueue) push(p SeedLinkDataPacket) bool {
+	size := packetBytes + 4*len(p.DataArr)
+	if q.limit > 0 && size > q.limit-q.bytes {
+		return false
+	}
+	p.DataArr = append([]int32(nil), p.DataArr...)
+	if n := len(q.pending); n > 0 && q.pending[n-1].Timestamp > p.Timestamp {
+		q.dirty = true
+	}
+	q.pending = append(q.pending, p)
+	q.bytes += size
+	return true
+}
+
+func ordered(p []SeedLinkDataPacket) []SeedLinkDataPacket {
+	less := func(i, j int) bool { return p[i].Timestamp < p[j].Timestamp }
+	if !sort.SliceIsSorted(p, less) {
+		p = append([]SeedLinkDataPacket(nil), p...)
+		sort.SliceStable(p, less)
+	}
+	return p
+}
+
+// takeBefore releases only packets preceding the next history record, so
+// packets arriving between provider batches also participate in the merge.
+// A zero cutoff drains the queue and switches to live mode once empty.
+func (q *liveQueue) takeBefore(at time.Time) []SeedLinkDataPacket {
+	q.Lock()
+	defer q.Unlock()
+	if len(q.pending) == 0 {
+		if at.IsZero() && !q.failed {
+			q.ready = true
 		}
-		newSeq, dataBytes, recordEnd, err := sendSeedLinkPacketAt(
-			station, location, network, e.DataType, client.GetSequence(), data, startTime,
-		)
-		if err != nil {
-			return err
-		}
-		if len(dataBytes) > 0 {
-			if _, err = client.Write(dataBytes); err != nil {
-				return err
-			}
-		}
-		client.SetSequence(newSeq)
-		sentThrough[data.Channel] = recordEnd
 		return nil
 	}
-
-	var err error
-	if !historyOnly {
-		// Subscribe before querying history so live packets arriving during the
-		// query can be queued and delivered after the historical window.
-		err = consumer.Subscribe(
-			clientID,
-			client.Channels,
-			func(data SeedLinkDataPacket) {
-				deliveryMutex.Lock()
-				defer deliveryMutex.Unlock()
-				if failed {
-					return
-				}
-				if !historyReady {
-					data.DataArr = append([]int32(nil), data.DataArr...)
-					pending = append(pending, data)
-					return
-				}
-				if err := deliver(data); err != nil {
-					failed = true
-					_ = client.Close()
-				}
-			},
-		)
-		if err != nil {
-			_, _ = client.Write([]byte(RES_ERR))
-			return err
-		}
-		client.Streaming = true
+	if q.dirty {
+		sort.SliceStable(q.pending, func(i, j int) bool { return q.pending[i].Timestamp < q.pending[j].Timestamp })
+		q.dirty = false
 	}
+	n := 0
+	for n < len(q.pending) && (at.IsZero() || time.UnixMilli(q.pending[n].Timestamp).Before(at)) {
+		q.bytes -= packetBytes + 4*len(q.pending[n].DataArr)
+		n++
+	}
+	p := q.pending[:n:n]
+	q.pending = q.pending[n:]
+	if len(q.pending) == 0 {
+		q.pending = nil
+	}
+	return p
+}
 
-	var records []SeedLinkDataPacket
-	if !client.StartTime.IsZero() {
-		endTime := client.EndTime
-		if endTime.IsZero() {
-			// Take the cutoff after subscribing. Packets published while history
-			// is queried or sent are buffered by the subscription above.
-			endTime = provider.GetCurrentTime()
-		}
-		records, err = provider.QueryHistory(client.StartTime, endTime, client.Channels)
-		if err != nil {
-			deliveryMutex.Lock()
-			failed = true
-			deliveryMutex.Unlock()
-			if client.Streaming {
-				_ = consumer.Unsubscribe(clientID)
-				client.Streaming = false
+func (e *END) Callback(c *SeedLinkClient, provider SeedLinkProvider, consumer SeedLinkConsumer, args ...string) error {
+	parent := c.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	id := c.RemoteAddr().String()
+	q := liveQueue{limit: c.StreamOptions.MaxPendingBytes}
+	if q.limit == 0 {
+		q.limit = 16 << 20
+	}
+	d := delivery{
+		client: c, dataType: e.DataType, through: make(map[string]time.Time),
+		writer: frameWriter{client: c, seq: c.GetSequence()},
+	}
+	if !c.EndTime.IsZero() && !c.EndTime.After(provider.GetCurrentTime()) {
+		d.end = c.EndTime
+	}
+	if !c.StartTime.IsZero() {
+		d.writer.buf = make([]byte, 0, batchSize)
+	}
+	if d.end.IsZero() {
+		// Subscribe before taking the cutoff, so no live packet falls in the gap.
+		err := consumer.Subscribe(id, c.Channels, func(p SeedLinkDataPacket) {
+			q.Lock()
+			if q.failed || parent.Err() != nil {
+				q.Unlock()
+				return
 			}
-			_, _ = client.Write([]byte(RES_ERR))
+			if !q.ready {
+				if q.push(p) {
+					q.Unlock()
+					return
+				}
+				cancel()
+			} else if d.packet(p) == nil && d.writer.flush() == nil {
+				q.Unlock()
+				return
+			}
+			q.failed = true
+			q.Unlock()
+			_ = c.Close()
+		})
+		if err != nil {
+			_, _ = c.Write([]byte(RES_ERR))
 			return err
 		}
-		records = append([]SeedLinkDataPacket(nil), records...)
+		c.Streaming = true
 	}
-
-	deliveryMutex.Lock()
-	records = append(records, pending...)
-	pending = nil
-	deliveryMutex.Unlock()
-
-	for {
-		sort.SliceStable(records, func(i, j int) bool {
-			return records[i].Timestamp < records[j].Timestamp
-		})
-		// historyReady stays false while this goroutine writes, allowing live
-		// callbacks to enqueue without waiting for slow network writes.
-		for _, dataPacket := range records {
-			if err = deliver(dataPacket); err != nil {
+	err := d.history(ctx, provider, &q)
+	for err == nil {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if err = d.writer.flush(); err != nil {
+			break
+		}
+		pending := q.takeBefore(time.Time{})
+		if len(pending) == 0 {
+			break
+		}
+		for _, p := range pending {
+			if err = d.packet(p); err != nil {
 				break
 			}
 		}
-
-		deliveryMutex.Lock()
-		if err != nil {
-			failed = true
-			deliveryMutex.Unlock()
-			if client.Streaming {
-				_ = consumer.Unsubscribe(clientID)
-				client.Streaming = false
-			}
+	}
+	if err != nil || ctx.Err() != nil {
+		q.Lock()
+		overflow := q.failed
+		q.failed = true
+		q.Unlock()
+		if c.Streaming {
+			_ = consumer.Unsubscribe(id)
+			c.Streaming = false
+		}
+		if overflow {
+			return ErrPendingOverflow
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !d.writer.started {
+			_, _ = c.Write([]byte(RES_ERR))
+		}
+		return err
+	}
+	if !d.end.IsZero() {
+		if _, err = c.Write([]byte(RES_END)); err != nil {
 			return err
 		}
-		records = pending
-		pending = nil
-		if len(records) == 0 {
-			historyReady = true
-			deliveryMutex.Unlock()
-			if historyOnly {
-				if _, err = client.Write([]byte(RES_END)); err != nil {
-					return err
-				}
-				return client.Close()
-			}
-			return nil
-		}
-		deliveryMutex.Unlock()
+		return c.Close()
 	}
+	return nil
 }
 
-// Fallback of "END" command, implements handler interface
 func (*END) Fallback(client *SeedLinkClient, provider SeedLinkProvider, consumer SeedLinkConsumer, args ...string) {
-	client.Close()
+	_ = client.Close()
+}
+
+// history merges queued live packets preceding the next ordered history item.
+// Ties favor history. Later arrivals are drained before enabling live writes.
+func (d *delivery) history(ctx context.Context, provider SeedLinkProvider, q *liveQueue) error {
+	c := d.client
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.StartTime.IsZero() {
+		return nil
+	}
+	end := c.EndTime
+	if end.IsZero() {
+		end = provider.GetCurrentTime()
+	}
+	var last time.Time
+	before := func(at time.Time) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if at.Before(last) {
+			return errors.New("slgo: history not in timestamp order")
+		}
+		last = at
+		if c.Streaming {
+			pending := q.takeBefore(at)
+			for i, p := range pending {
+				if err := d.packet(p); err != nil {
+					return err
+				}
+				pending[i] = SeedLinkDataPacket{}
+			}
+		}
+		return nil
+	}
+	batch := func(items []SeedLinkDataPacket) error {
+		for _, p := range items {
+			if err := before(time.UnixMilli(p.Timestamp)); err != nil {
+				return err
+			}
+			if err := d.packet(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var err error
+	switch p := provider.(type) {
+	case SeedLinkRecordProvider:
+		err = p.StreamRecords(ctx, c.StartTime, end, c.Channels, func(r SeedLinkRecord) error {
+			if err := before(r.StartTime); err != nil {
+				return err
+			}
+			return d.record(&r)
+		})
+	case SeedLinkHistoryStreamer:
+		err = p.StreamHistory(ctx, c.StartTime, end, c.Channels, func(items []SeedLinkDataPacket) error {
+			if err := batch(items); err != nil {
+				return err
+			}
+			return d.writer.flush()
+		})
+	default:
+		var items []SeedLinkDataPacket
+		items, err = provider.QueryHistory(c.StartTime, end, c.Channels)
+		if err == nil && ctx.Err() == nil {
+			err = batch(ordered(items))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }

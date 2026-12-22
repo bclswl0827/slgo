@@ -12,9 +12,7 @@ func (h *hooks) OnConnection(client *handlers.SeedLinkClient) {
 	log.Printf("client %v connected", client.RemoteAddr())
 }
 
-func (h *hooks) OnData(client *handlers.SeedLinkClient, data []byte) {
-	log.Printf("%d bytes sent to client %v", len(data), client.RemoteAddr())
-}
+func (h *hooks) OnData(*handlers.SeedLinkClient, []byte) {}
 
 func (h *hooks) OnClose(client *handlers.SeedLinkClient) {
 	log.Printf("client %v disconnected", client.RemoteAddr())
