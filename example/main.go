@@ -19,6 +19,7 @@ const (
 )
 
 func main() {
+	log.SetFlags(log.LstdFlags | log.LUTC)
 	messageBus := messagebus.New(65535)
 
 	// Create a new ticker that will publish a message every second

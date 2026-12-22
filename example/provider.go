@@ -44,24 +44,24 @@ func (p *provider) GetStations() []handlers.SeedLinkStation {
 func (p *provider) GetStreams() []handlers.SeedLinkStream {
 	return []handlers.SeedLinkStream{
 		{
-			BeginTime: p.GetStartTime().Format("2006-01-02 15:04:01"),
-			EndTime:   p.GetCurrentTime().Format("2006-01-02 15:04:01"),
+			BeginTime: p.GetStartTime().UTC().Format("2006-01-02 15:04:05"),
+			EndTime:   p.GetCurrentTime().UTC().Format("2006-01-02 15:04:05"),
 			SeedName:  "EHZ",
 			Location:  "00",
 			Type:      "D",
 			Station:   "SHAKE", // Should match the station name in GetStations
 		},
 		{
-			BeginTime: p.GetStartTime().Format("2006-01-02 15:04:01"),
-			EndTime:   p.GetCurrentTime().Format("2006-01-02 15:04:01"),
+			BeginTime: p.GetStartTime().UTC().Format("2006-01-02 15:04:05"),
+			EndTime:   p.GetCurrentTime().UTC().Format("2006-01-02 15:04:05"),
 			SeedName:  "EHE",
 			Location:  "00",
 			Type:      "D",
 			Station:   "SHAKE", // Should match the station name in GetStations
 		},
 		{
-			BeginTime: p.GetStartTime().Format("2006-01-02 15:04:01"),
-			EndTime:   p.GetCurrentTime().Format("2006-01-02 15:04:01"),
+			BeginTime: p.GetStartTime().UTC().Format("2006-01-02 15:04:05"),
+			EndTime:   p.GetCurrentTime().UTC().Format("2006-01-02 15:04:05"),
 			SeedName:  "EHN",
 			Location:  "00",
 			Type:      "D",
