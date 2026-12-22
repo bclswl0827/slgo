@@ -35,6 +35,7 @@ func (t *TIME) Callback(client *SeedLinkClient, provider SeedLinkProvider, consu
 
 	client.StartTime = startTime
 	client.EndTime = endTime
+	client.implicitStart = false
 	_, err = client.Write([]byte(RES_OK))
 	return err
 }

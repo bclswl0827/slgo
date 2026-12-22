@@ -24,17 +24,29 @@ func (*SELECT) Callback(client *SeedLinkClient, provider SeedLinkProvider, consu
 		channel.ChannelType = subtype
 	}
 
-	if !validCode(locationAndChannel, "?*_-!") {
+	// A leading ! excludes matching streams.
+	negation := ""
+	if rest, found := strings.CutPrefix(locationAndChannel, "!"); found {
+		negation, locationAndChannel = "!", rest
+	}
+	if !validCode(locationAndChannel, "?*_-") {
 		_, err := client.Write([]byte(RES_ERR))
 		return err
 	}
 	switch len(locationAndChannel) {
 	case 3:
-		client.Location = "00"
-		channel.ChannelName = locationAndChannel
+		// Without a location the selector matches any advertised location.
+		// client.Location is only used for providers advertising no streams.
+		if client.Location == "" {
+			client.Location = "00"
+		}
+		channel.ChannelName = negation + locationAndChannel
 	case 5:
-		client.Location = locationAndChannel[:2]
-		channel.ChannelName = locationAndChannel[2:5]
+		channel.Location = locationAndChannel[:2]
+		if negation == "" {
+			client.Location = channel.Location
+		}
+		channel.ChannelName = negation + locationAndChannel[2:5]
 	default:
 		_, err := client.Write([]byte(RES_ERR))
 		return err

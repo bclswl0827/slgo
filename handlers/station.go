@@ -20,8 +20,19 @@ func (s *STATION) Callback(client *SeedLinkClient, provider SeedLinkProvider, co
 		return err
 	}
 
-	client.Station = s.truncate(args[0], 5)
-	client.Network = s.truncate(network, 2)
+	station, network := s.truncate(args[0], 5), s.truncate(network, 2)
+	// Bind to the advertised identity, so a misconfigured client fails here
+	// instead of receiving one station's data labelled as another.
+	if stations := provider.GetStations(); len(stations) > 0 {
+		matched, err := matchStation(stations, station, network)
+		if err != nil {
+			_, err := client.Write([]byte(RES_ERR))
+			return err
+		}
+		station, network = matched.Station, matched.Network
+	}
+	client.Station = station
+	client.Network = network
 	_, err := client.Write([]byte(RES_OK))
 	return err
 }

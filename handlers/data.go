@@ -41,6 +41,7 @@ func (*DATA) Callback(client *SeedLinkClient, provider SeedLinkProvider, consume
 	client.SetSequence(sequence)
 	client.StartTime = startTime
 	client.EndTime = time.Time{}
+	client.implicitStart = len(args) < 2
 	_, err := client.Write([]byte(RES_OK))
 	return err
 }

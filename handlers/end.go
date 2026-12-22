@@ -84,6 +84,10 @@ func (e *END) Callback(c *SeedLinkClient, provider SeedLinkProvider, consumer Se
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if err := resolveSelection(c, provider); err != nil {
+		_, _ = c.Write([]byte(RES_ERR))
+		return err
+	}
 	id := c.RemoteAddr().String()
 	q := liveQueue{limit: c.StreamOptions.MaxPendingBytes}
 	if q.limit == 0 {
@@ -192,6 +196,16 @@ func (d *delivery) history(ctx context.Context, provider SeedLinkProvider, q *li
 	if end.IsZero() {
 		end = provider.GetCurrentTime()
 	}
+	// Delivery failures are always fatal. Provider failures are tolerated for
+	// the implicit DATA window: it only bridges negotiation latency, and live
+	// data must not depend on the history backend being available.
+	var deliveryErr error
+	deliver := func(err error) error {
+		if err != nil && deliveryErr == nil {
+			deliveryErr = err
+		}
+		return err
+	}
 	var last time.Time
 	before := func(at time.Time) error {
 		if err := ctx.Err(); err != nil {
@@ -205,7 +219,7 @@ func (d *delivery) history(ctx context.Context, provider SeedLinkProvider, q *li
 			pending := q.takeBefore(at)
 			for i, p := range pending {
 				if err := d.packet(p); err != nil {
-					return err
+					return deliver(err)
 				}
 				pending[i] = SeedLinkDataPacket{}
 			}
@@ -218,7 +232,7 @@ func (d *delivery) history(ctx context.Context, provider SeedLinkProvider, q *li
 				return err
 			}
 			if err := d.packet(p); err != nil {
-				return err
+				return deliver(err)
 			}
 		}
 		return nil
@@ -230,14 +244,14 @@ func (d *delivery) history(ctx context.Context, provider SeedLinkProvider, q *li
 			if err := before(r.StartTime); err != nil {
 				return err
 			}
-			return d.record(&r)
+			return deliver(d.record(&r))
 		})
 	case SeedLinkHistoryStreamer:
 		err = p.StreamHistory(ctx, c.StartTime, end, c.Channels, func(items []SeedLinkDataPacket) error {
 			if err := batch(items); err != nil {
 				return err
 			}
-			return d.writer.flush()
+			return deliver(d.writer.flush())
 		})
 	default:
 		var items []SeedLinkDataPacket
@@ -246,8 +260,14 @@ func (d *delivery) history(ctx context.Context, provider SeedLinkProvider, q *li
 			err = batch(ordered(items))
 		}
 	}
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ctx.Err()
+	if deliveryErr != nil {
+		return deliveryErr
+	}
+	if err != nil && c.implicitStart && c.Streaming {
+		return nil
+	}
+	return err
 }

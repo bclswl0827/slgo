@@ -53,7 +53,7 @@ func (d *delivery) samples(p SeedLinkDataPacket, start time.Time) error {
 			p.DataArr = p.DataArr[:keep]
 		}
 	}
-	end, err := d.writer.encode(c.Station, c.Location, c.Network, d.dataType, p, start)
+	end, err := d.writer.encode(c.Station, locationOf(c, p.Channel), c.Network, d.dataType, p, start)
 	if err == nil {
 		d.through[p.Channel] = end
 	}

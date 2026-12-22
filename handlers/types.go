@@ -31,9 +31,13 @@ const (
 	RES_END = "END"
 )
 
+// SeedLinkChannel is a negotiated selector. After END resolves it against
+// GetStreams, it names one concrete advertised stream.
 type SeedLinkChannel struct {
 	ChannelName string
 	ChannelType string
+	// Location is empty when the selector did not constrain the location.
+	Location string
 }
 
 // StreamOptions controls per-connection limits. Zero uses the default;
@@ -62,6 +66,10 @@ type SeedLinkClient struct {
 	Channels  []SeedLinkChannel
 	StartTime time.Time
 	EndTime   time.Time
+
+	// implicitStart marks a StartTime set by DATA without a time argument. That
+	// history only bridges negotiation latency, so its failure is not fatal.
+	implicitStart bool
 }
 
 // Write serializes writes to a client connection. Streaming callbacks and
